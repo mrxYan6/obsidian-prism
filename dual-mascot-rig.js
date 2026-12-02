@@ -3462,6 +3462,7 @@
     const startBallistic = startEntityBallistic, startMiniBallistic = startEntityBallistic;
 
     const dragReleaseHooks = [];
+    const releaseAllDrags = () => { for (const fn of dragReleaseHooks) try { fn(); } catch {} };
     let dragRafPending = false, dragRafId = 0, typeRaf = 0;
     const schedTypeRender = () => { if (!disposed && !typeRaf) typeRaf = rAF(() => { typeRaf = 0; if (!disposed) renderAllFrames(); }); };
     const cAF =
@@ -3497,14 +3498,29 @@
     // 统一主宠 + 迷你蟹指针拖拽绑定（主宠附带右键甜甜圈 & Alt+左键热咖啡投喂）
     const bindEntityPointer = (ent) => {
       const mini = isMiniEnt(ent), domNode = mini ? ent.canvas : ent.el, dragThreshold = mini ? 2.5 : 7;
-      let downX = 0, downY = 0, startX = 0, startY = 0, cachedA = 720, cachedB = 680;
-      let lastMoveX = 0, lastMoveY = 0, lastMoveT = 0, moved = false, petTimer = 0, petTriggered = false;
+      let downX = 0, downY = 0, startX = 0, startY = 0, cachedA = 0, cachedB = 680;
+      let lastMoveT = 0, moved = false, petTimer = 0, petTriggered = false, pid = null, lastEv = null;
+      const bad = (e) => pid != null && e?.pointerId != null && e.pointerId !== pid;
+      const bindEvs = (t, evs, on, cap) => {
+        const f = t?.[on ? 'addEventListener' : 'removeEventListener'];
+        if (isFn(f)) for (const [e, h] of evs) f.call(t, e, h, cap);
+      };
+      const endP = (p) => {
+        const id = pid ?? p;
+        clearTimeout(petTimer);
+        if (lastMoveT) { lastMoveT = 0; bindEvs(win, winEvs, false, true); }
+        pid = lastEv = null;
+        if (id != null) try { ent.el?.releasePointerCapture?.(id); } catch {}
+      };
       const onDown = (evt) => {
         if (yieldMode === 'peek' || evt.button !== 0 || (mini && !miniPileEnabled)) return;
         evt.preventDefault(); evt.stopPropagation();
         if (!mini && evt.altKey) { feedActor(ent, 'coffee'); return; }
-        try { ent.el.setPointerCapture?.(evt.pointerId); } catch {}
+        if (lastMoveT) onEnd();
         const downNow = nowMs();
+        pid = evt.pointerId ?? null; lastEv = null; lastMoveT = downNow;
+        try { ent.el.setPointerCapture?.(pid); } catch {}
+        bindEvs(win, winEvs, true, true);
         if (ent.glideUntil && downNow < ent.glideUntil) {
           ent.glideSeq = (ent.glideSeq || 0) + 1; ent.glideUntil = 0;
           try {
@@ -3514,33 +3530,24 @@
               else ent.x = clampActorX(er.left - hr.left);
             }
           } catch {}
-          if (mini) { if (ent.el?.style) ent.el.style.transition = ''; }
-          else {
-            for (const cid of getTowerMembers(ent.id)) {
-              const member = getEnt(cid);
-              if (!member) continue;
-              member.glideSeq = (member.glideSeq || 0) + 1; member.glideUntil = 0;
-              if (member.el?.style) member.el.style.transition = '';
-            }
-            syncTower(ent);
+          for (const cid of mini ? [ent.id] : getTowerMembers(ent.id)) {
+            const m = getEnt(cid);
+            if (!m) continue;
+            m.glideSeq = (m.glideSeq || 0) + 1; m.glideUntil = 0;
+            if (m.el?.style) m.el.style.transition = '';
           }
+          if (!mini) syncTower(ent);
         }
         if (!mini) ent.reboundNoBump = false;
-        if (mini) {
-          const { minX, maxX } = stageBoundsX(), hw = entHalfW(ent);
-          cachedA = minX + hw; cachedB = maxX - hw; startX = entCx(ent);
-        } else { cachedA = readStageWidth(); startX = ent.x; }
-        downX = lastMoveX = evt.clientX; downY = lastMoveY = evt.clientY;
+        const b = entBounds(mini);
+        cachedA = b.lo; cachedB = b.hi; startX = mini ? entCx(ent) - 32 : ent.x;
+        downX = evt.clientX; downY = evt.clientY;
         startY = ent.stackedOn ? footYOf(ent) : ent.y || 0;
-        lastMoveT = downNow; moved = petTriggered = false;
+        moved = petTriggered = false;
         if (!mini) {
           ent._wokeOnDown = isActorSleepingPose(ent, downNow);
           if (ent._wokeOnDown) ent.awakeUntil = downNow + 20000;
-          if (dozing && !isHostSleeping() && !isDocHidden()) {
-            dozing = false;
-            dAt = 0;
-            lastActivityAt = downNow;
-          }
+          if (dozing && !isHostSleeping() && !isDocHidden()) { dozing = false; dAt = 0; lastActivityAt = downNow; }
         }
         markActivity(); rstEnt(ent);
         if (!mini) {
@@ -3549,7 +3556,9 @@
         }
       };
       const onMove = (evt) => {
-        if (lastMoveT === 0) return;
+        if (!lastMoveT || evt === lastEv || bad(evt)) return;
+        lastEv = evt;
+        if (evt.buttons != null && !(evt.buttons & 1)) { onEnd(); return; }
         const dxTotal = evt.clientX - downX, dyTotal = evt.clientY - downY;
         let justStarted = false;
         if (!moved && Math.hypot(dxTotal, dyTotal) > dragThreshold) {
@@ -3560,76 +3569,71 @@
         }
         if (!moved) return;
         evt.stopPropagation?.();
-        const now = nowMs(), dt = max(4, now - lastMoveT);
-        ent.vx = ent.vx * 0.4 + (((evt.clientX - lastMoveX) / dt) * 16) * 0.6;
-        ent.vy = ent.vy * 0.4 + (((evt.clientY - lastMoveY) / dt) * 16) * 0.6;
-        ent.rot = clamp(-ent.vx * 0.7, -14, 14);
-        lastMoveX = evt.clientX; lastMoveY = evt.clientY; lastMoveT = now;
-        const nextY = clamp(startY + dyTotal, -180, 0);
-        if (mini) {
-          const nextPx = clamp(startX + dxTotal, cachedA, cachedB) - 32;
-          ent.px = nextPx; ent.lastX = round(nextPx); ent.y = nextY;
-          applyMiniTransform(ent, snapCoord(nextPx, true), snapCoord(nextY, true), '39', ent.rot);
-        } else {
-          const { minAx, maxAx } = actorBoundsX(cachedA);
-          ent.x = clamp(startX + dxTotal, minAx, maxAx); ent.y = nextY;
-          applyActorTransform(ent, now);
-        }
-        if (justStarted) renderAllFrames(now); else scheduleDragRender();
+        const now = nowMs(), dt = max(4, now - lastMoveT), prevY = justStarted ? startY : (ent.y || 0), nextY = clamp(startY + dyTotal, -180, 0);
+        const nextX = clamp(startX + dxTotal, cachedA, cachedB), prevX = justStarted ? startX : mini ? ent.px : ent.x;
+        const vx = (ent.vx = ent.vx * 0.4 + ((nextX - prevX) / dt) * 9.6);
+        ent.vy = ent.vy * 0.4 + ((nextY - prevY) / dt) * 9.6;
+        ent.rot = clamp(-vx * 0.7, -14, 14);
+        lastMoveT = now; ent.y = nextY;
+        if (mini) { ent.px = nextX; ent.lastX = round(nextX); applyMiniTransform(ent, snapCoord(nextX, true), snapCoord(nextY, true), '39', ent.rot); }
+        else { ent.x = nextX; applyActorTransform(ent, now); }
+        justStarted ? renderAllFrames(now) : scheduleDragRender();
         if (!mini && !reducedMotion && ent.dragging && ent.y > -22) {
+          const av = abs(vx);
           for (const other of activeMainActors()) {
             if (other === ent || other.dragging || other.stackedOn || other.y !== 0 || abs(ent.x - other.x) >= 38) continue;
-            if (abs(ent.vx) >= 2.0 && canTriggerPair('dragBump', now, 750)) {
-              const pushDir = ent.vx >= 0 ? 1 : -1;
+            if (av >= 2.0 && canTriggerPair('dragBump', now, 750)) {
+              const pushDir = vx >= 0 ? 1 : -1;
               startClip(other, 'wow', 750, { sym: 'bang', face: pushDir > 0 ? 'left' : 'right' });
-              startEntityBallistic(other, pushDir * min(5.2, abs(ent.vx) * 0.58), -2.5);
+              startEntityBallistic(other, pushDir * min(5.2, av * 0.58), -2.5);
               recordInteraction('dragBump', `${ent.id}->${other.id}`, now); scheduleDragRender(); break;
-            } else if (abs(ent.vx) < 2.0 && canTriggerPair('dragPass', now, 1400)) {
+            } else if (av < 2.0 && canTriggerPair('dragPass', now, 1400)) {
               gaze(other, ent.x < other.x ? 'left' : 'right', 750, false, 'note'); hop(other, 'wave');
               recordInteraction('dragPass', `${ent.id}->${other.id}`, now); scheduleDragRender(); break;
             }
           }
-          if (miniPileEnabled && ent.y > -16 && abs(ent.vx) > 1.4 && canTriggerPair('dragCrab', now, 800) && miniCrabs.some((mc) => !mc.act && !mc.stackedOn && abs(crabHostCenter(mc) - (ent.x + 48)) < 32)) {
+          if (miniPileEnabled && ent.y > -16 && av > 1.4 && canTriggerPair('dragCrab', now, 800) && miniCrabs.some((mc) => !mc.act && !mc.stackedOn && abs(crabHostCenter(mc) - (ent.x + 48)) < 32)) {
             scatterCrabsNear(ent.x + 48); recordInteraction('crabScatter', ent.id, now); scheduleDragRender();
           }
         }
       };
-      const onUp = (evt) => {
-        if (lastMoveT === 0) return;
-        clearTimeout(petTimer); ent.el.releasePointerCapture?.(evt.pointerId);
-        const prevMoveT = lastMoveT; lastMoveT = 0;
-        if (moved) {
+      const onEnd = (evt) => {
+        const isUp = evt?.type === 'pointerup';
+        if ((!lastMoveT && (isUp || !ent.dragging)) || bad(evt)) return;
+        const prevMoveT = lastMoveT;
+        endP(evt?.pointerId);
+        if (moved || (!isUp && ent.dragging)) {
           if (!mini) ent._wokeOnDown = false;
-          ent.dragging = false; syncMascotDragRootAttr();
+          moved = ent.dragging = false;
+          if (!isUp) {
+            ent.ballisticActive = false; ent.vx = ent.vy = ent.rot = 0;
+            syncMascotDragRootAttr(); syncDirectMotionDomAttr(ent, domNode);
+            if (!disposed) startEntityBallistic(ent, 0, 0, { noSnap: true });
+            return;
+          }
+          syncMascotDragRootAttr();
           const pNow = nowMs();
           if (pNow - prevMoveT > 35) ent.vx = ent.vy = 0;
-          if (Math.hypot(ent.vx, ent.vy) < 4.5 && trySnapOntoTower(ent, pNow)) { syncDirectMotionDomAttr(ent, domNode); moved = false; return; }
-          if (!mini) { const wallNow = Date.now(); if (wallNow - ent.lastThrowAt > 8000) ent.throws = 0; ent.throws += 1; ent.lastThrowAt = wallNow; }
+          if (Math.hypot(ent.vx, ent.vy) < 4.5 && trySnapOntoTower(ent, pNow)) { syncDirectMotionDomAttr(ent, domNode); return; }
+          if (!mini) { const w = Date.now(); ent.throws = w - ent.lastThrowAt > 8000 ? 1 : ent.throws + 1; ent.lastThrowAt = w; }
           const mul = mini ? 0.78 : 0.85;
-          startEntityBallistic(ent, ent.vx * mul, ent.vy * mul); moved = false; return;
+          startEntityBallistic(ent, ent.vx * mul, ent.vy * mul); return;
         }
+        if (!isUp) return;
         if (mini) { ent.bumpUntilTick = tickIdx + 6; ent.passHopUntilTick = tickIdx + 4; renderAllFrames(); }
         else if (!petTriggered) triggerPoke(ent, true);
       };
-      const cancelDragOnBlur = () => {
-        if (lastMoveT === 0 && !ent.dragging) return;
-        clearTimeout(petTimer); lastMoveT = 0;
-        if (moved || ent.dragging) {
-          moved = ent.dragging = ent.ballisticActive = false; ent.vx = ent.vy = ent.rot = 0;
-          syncMascotDragRootAttr(); syncDirectMotionDomAttr(ent, domNode);
-          if (!disposed) startEntityBallistic(ent, 0, 0, { noSnap: true });
-        }
-      };
-      dragReleaseHooks.push(cancelDragOnBlur);
+      const winEvs = [['pointermove', onMove], ['pointerup', onEnd], ['pointercancel', onEnd]];
+      dragReleaseHooks.push(onEnd);
       const onContextMenu = (evt) => { if (!mini && yieldMode !== 'peek') { evt.preventDefault(); evt.stopPropagation(); feedActor(ent, 'donut'); } };
-      const ptrEvs = [['pointerdown', onDown], ['pointermove', onMove], ['pointerup', onUp], ['pointercancel', onUp]];
+      const ptrEvs = [['pointerdown', onDown], ...winEvs, ['lostpointercapture', onEnd]];
       if (!mini) ptrEvs.push(['contextmenu', onContextMenu]);
-      for (const [ev, fn] of ptrEvs) ent.el.addEventListener(ev, fn);
+      bindEvs(ent.el, ptrEvs, true);
       const unbind = () => {
-        clearTimeout(petTimer);
-        const idx = dragReleaseHooks.indexOf(cancelDragOnBlur);
+        endP();
+        const idx = dragReleaseHooks.indexOf(onEnd);
         if (idx >= 0) dragReleaseHooks.splice(idx, 1);
-        if (ent.el) for (const [ev, fn] of ptrEvs) ent.el.removeEventListener(ev, fn);
+        bindEvs(ent.el, ptrEvs, false);
       };
       ent._pointerCleanup = unbind; cleanups.push(unbind);
     };
@@ -3700,7 +3704,7 @@
     const onWBlur = () => {
       if (disposed) return;
       wb = true;
-      for (let i = 0; i < dragReleaseHooks.length; i++) dragReleaseHooks[i]();
+      releaseAllDrags();
       syncHeartbeat();
     };
     const onWFocus = () => { wb = false; syncPwr(); };
@@ -4130,7 +4134,7 @@
       hostEl.addEventListener('pointermove', onApproach, { passive: true });
       cleanups.push(() => { hostEl.removeEventListener('pointerenter', onApproach); hostEl.removeEventListener('pointermove', onApproach); });
     }
-    const onVisibilityChange = () => { if (!disposed) syncVis(); };
+    const onVisibilityChange = () => { if (!disposed) { if (isDocHidden()) releaseAllDrags(); syncVis(); } };
     if (doc && isFn(doc.addEventListener)) {
       doc.addEventListener('visibilitychange', onVisibilityChange);
       cleanups.push(() => { doc.removeEventListener('visibilitychange', onVisibilityChange); });
@@ -4155,7 +4159,7 @@
         setOptA(hostEl, 'data-ag-mascot-peek', isPeek, '1');
         if (hostEl.style) { hostEl.style.pointerEvents = isPeek ? 'none' : ''; hostEl.style.zIndex = isPeek ? '8' : ''; }
       }
-      if (isPeek) dragReleaseHooks.forEach((fn) => { try { fn(); } catch {} });
+      if (isPeek) releaseAllDrags();
       for (const a of activeMainActors()) {
         if (!a?.el) continue;
         if (isPeek && !a.dragging) { a.seq = a.overridePose = null; a.overrideUntil = 0; }
